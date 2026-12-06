@@ -15,26 +15,19 @@
   function load(){try{const old=JSON.parse(localStorage.getItem(KEY)||'null');if(old&&old.days&&typeof old.days==='object'){const d={...defaultState(),...old};d.settings={...defaultState().settings,...(old.settings||{})};d.categories=Array.isArray(old.categories)?old.categories:defaultState().categories;d.habits=Array.isArray(old.habits)?old.habits:[];d.templates=Array.isArray(old.templates)?old.templates:[];d.schedules=Array.isArray(old.schedules)?old.schedules:[];d.menus=old.menus&&typeof old.menus==='object'?old.menus:{};d.menuArchive=Array.isArray(old.menuArchive)?old.menuArchive:[];d.reminderLog=old.reminderLog&&typeof old.reminderLog==='object'?old.reminderLog:{};Object.values(d.days).forEach(day=>{day.tasks=Array.isArray(day.tasks)?day.tasks:[];day.waterLog=Array.isArray(day.waterLog)?day.waterLog:[];day.naps=Array.isArray(day.naps)?day.naps:[];if(!day.sleep||typeof day.sleep!=='object')day.sleep={};if(!day.sleep.bedtime&&day.sleepBedtime)day.sleep.bedtime=day.sleepBedtime;if(!day.sleep.wake&&day.sleepWake)day.sleep.wake=day.sleepWake;if(!day.sleep.quality&&day.sleepQuality)day.sleep.quality=day.sleepQuality;if(!day.review&&(day.reviewWentWell||day.reviewChallenges||day.tomorrowPrep||day.energy))day.review={notes:[day.reviewWentWell,day.reviewChallenges].filter(Boolean).join('\n'),tomorrow:day.tomorrowPrep||'',energy:day.energy||''};});return d;}return defaultState();}catch(e){console.warn('Stored SARATHI data could not be read',e);return defaultState();}}
   let state=load(), currentDate=today(), toastTimer;
 
-  // Firebase cloud sync for SARATHI. Local storage remains enabled as an offline cache.
-  // Firebase Authentication and Firestore are loaded at runtime so the existing HTML
-  // structure and current app features do not need to be replaced.
-  const SARATHI_FIREBASE_CONFIG = {
-    apiKey: "AIzaSyAhffg91zociwoa0FvGkL9oeUL-h-Fji5A",
-    authDomain: "sarathi-sync.firebaseapp.com",
-    projectId: "sarathi-sync",
-    storageBucket: "sarathi-sync.firebasestorage.app",
-    messagingSenderId: "885641257302",
-    appId: "1:885641257302:web:36535800bf392aa844f6f7",
-    measurementId: "G-SBNWCMQPF3"
-  };
-  let sarathiFirebase = null;
-  let sarathiAuth = null;
-  let sarathiDb = null;
+  // Supabase cloud sync for SARATHI. Local storage remains the offline cache.
+  // The Supabase client library is loaded at runtime, so index.html needs no extra script tag.
+  const SARATHI_SUPABASE_URL = "https://hnzajsgjaafufsdvlsnz.supabase.co";
+  const SARATHI_SUPABASE_PUBLISHABLE_KEY = "sb_publishable_mvkw_qQjLS72_S27Ix_4pg_FhNdH8No";
+  const SARATHI_SUPABASE_TABLE = "sarathi_state";
+  let sarathiSupabase = null;
   let sarathiUser = null;
+  let sarathiSigningInId = null;
   let sarathiCloudReady = false;
   let sarathiCloudTimer = null;
   let sarathiCloudApplying = false;
-  let sarathiCloudUnsubscribe = null;
+  let sarathiCloudChannel = null;
+  let sarathiLastWriteAt = null;
 
   function setCloudStatus(message) {
     const node = document.getElementById('sarathi-cloud-status');
@@ -75,7 +68,7 @@
       <div class="account-popover-head">
         <div>
           <strong>Account &amp; cloud sync</strong>
-          <div id="sarathi-cloud-status" role="status" aria-live="polite">Not signed in · data is saved on this device</div>
+          <div id="sarathi-cloud-status" role="status" aria-live="polite">Connecting to Supabase…</div>
         </div>
         <button class="account-popover-close" id="sarathi-cloud-close" type="button" aria-label="Close account panel">✕</button>
       </div>
@@ -109,74 +102,130 @@
 
     const email = () => document.getElementById('sarathi-cloud-email').value.trim();
     const password = () => document.getElementById('sarathi-cloud-password').value;
+
     document.getElementById('sarathi-cloud-signin').addEventListener('click', async () => {
-      if (!sarathiAuth) return setCloudStatus('Firebase is still loading. Try again in a moment.');
-      if (!email() || !password()) return setCloudStatus('Enter your email and password.');
+      if (!sarathiSupabase) return setCloudStatus('Supabase is still loading. Please try again in a moment.');
+      if (!email() || !password()) return setCloudStatus('Enter your full email address and password.');
+      const button = document.getElementById('sarathi-cloud-signin');
+      button.disabled = true;
+      setCloudStatus('Signing in…');
       try {
-        await sarathiAuth.signInWithEmailAndPassword(email(), password());
-      } catch (error) { setCloudStatus(firebaseErrorMessage(error)); }
+        const { error } = await sarathiSupabase.auth.signInWithPassword({ email: email(), password: password() });
+        if (error) setCloudStatus(supabaseErrorMessage(error));
+      } catch (error) {
+        console.error('SARATHI sign-in failed:', error);
+        setCloudStatus(supabaseErrorMessage(error));
+      } finally { button.disabled = false; }
     });
+
     document.getElementById('sarathi-cloud-register').addEventListener('click', async () => {
-      if (!sarathiAuth) return setCloudStatus('Firebase is still loading. Try again in a moment.');
-      if (!email() || !password()) return setCloudStatus('Enter an email and password.');
-      if (password().length < 6) return setCloudStatus('Use a password with at least 6 characters.');
+      if (!sarathiSupabase) return setCloudStatus('Supabase is still loading. Please try again in a moment.');
+      const accountEmail = email();
+      const accountPassword = password();
+      if (!accountEmail) return setCloudStatus('Enter your full email address, for example you@example.com.');
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(accountEmail)) return setCloudStatus('That email address looks incomplete. Include a domain such as @gmail.com.');
+      if (!accountPassword) return setCloudStatus('Enter a password.');
+      if (accountPassword.length < 6) return setCloudStatus('Use a password with at least 6 characters.');
+      const button = document.getElementById('sarathi-cloud-register');
+      button.disabled = true;
+      setCloudStatus('Creating your account…');
       try {
-        await sarathiAuth.createUserWithEmailAndPassword(email(), password());
-      } catch (error) { setCloudStatus(firebaseErrorMessage(error)); }
+        const { data, error } = await sarathiSupabase.auth.signUp({
+          email: accountEmail,
+          password: accountPassword,
+          options: { emailRedirectTo: window.location.href.split('#')[0] }
+        });
+        if (error) {
+          console.error('SARATHI signup failed:', error);
+          setCloudStatus(supabaseErrorMessage(error));
+          return;
+        }
+        if (data.user && !data.session) {
+          setCloudStatus('Account request accepted. Check your inbox (and Spam) to confirm your email, then sign in. If this email was already registered, try Sign in.');
+        } else if (data.session) {
+          setCloudStatus('Account created and signed in. Your SARATHI cloud sync is ready.');
+        } else {
+          setCloudStatus('Signup request completed. Try signing in or check your email.');
+        }
+      } catch (error) {
+        console.error('SARATHI signup failed:', error);
+        setCloudStatus(supabaseErrorMessage(error));
+      } finally { button.disabled = false; }
     });
+
     document.getElementById('sarathi-cloud-signout').addEventListener('click', async () => {
-      try { if (sarathiAuth) await sarathiAuth.signOut(); }
-      catch (error) { setCloudStatus(firebaseErrorMessage(error)); }
+      if (!sarathiSupabase) return;
+      try {
+        const { error } = await sarathiSupabase.auth.signOut();
+        if (error) setCloudStatus(supabaseErrorMessage(error));
+        else setCloudStatus('Signed out. Your local data is still available on this device.');
+      } catch (error) { setCloudStatus(supabaseErrorMessage(error)); }
     });
   }
 
-  function firebaseErrorMessage(error) {
-    const code = error && error.code;
-    const messages = {
-      'auth/invalid-email': 'That email address is not valid.',
-      'auth/user-not-found': 'No account found for that email. Use Create account if this is your first time.',
-      'auth/wrong-password': 'Incorrect password. Try again.',
-      'auth/invalid-credential': 'Email or password is incorrect.',
-      'auth/email-already-in-use': 'An account already exists for this email. Sign in instead.',
-      'auth/weak-password': 'Choose a stronger password (at least 6 characters).',
-      'auth/operation-not-allowed': 'Email/password sign-in is not enabled in Firebase Authentication.',
-      'permission-denied': 'Firestore denied access. Check the published security rules.',
-      'unavailable': 'Firebase is temporarily unavailable. Your data remains saved locally.'
-    };
-    return messages[code] || `Firebase error: ${(error && error.message) || 'Please try again.'}`;
+  function supabaseErrorMessage(error) {
+    const message = String(error?.message || 'Please try again.');
+    if (/invalid login credentials/i.test(message)) return 'Email or password is incorrect. If this is your first time, create an account.';
+    if (/email not confirmed/i.test(message)) return 'Your account exists, but email confirmation is pending. Open the confirmation email, then sign in.';
+    if (/user already registered|already been registered|already exists/i.test(message)) return 'This email may already have an account. Try Sign in.';
+    if (/invalid email/i.test(message)) return 'Enter a valid full email address, such as you@example.com.';
+    if (/password should be at least/i.test(message)) return 'Use a password with at least 6 characters.';
+    if (/row.level security|permission denied|not allowed/i.test(message)) return 'Supabase blocked this request. Check the sarathi_state table RLS policies.';
+    if (/relation .* does not exist|could not find the table/i.test(message)) return 'The sarathi_state table was not found in Supabase. Run the setup SQL.';
+    if (/fetch|network/i.test(message)) return 'Network error. Local saving still works.';
+    return `Supabase: ${message}`;
   }
 
-  function loadFirebaseCompatScript(src) {
-    return new Promise((resolve, reject) => {
+  async function loadSupabaseScript() {
+    if (window.supabase?.createClient) return;
+    await new Promise((resolve, reject) => {
       const script = document.createElement('script');
-      script.src = src;
+      script.src = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';
       script.async = true;
       script.onload = resolve;
-      script.onerror = () => reject(new Error(`Could not load ${src}`));
+      script.onerror = () => reject(new Error('Could not load Supabase client library.'));
       document.head.appendChild(script);
     });
+    if (!window.supabase?.createClient) throw new Error('Supabase client library did not initialize.');
   }
 
-  function cloudStateRef() {
-    if (!sarathiDb || !sarathiUser) return null;
-    return sarathiDb.collection('users').doc(sarathiUser.uid)
-      .collection('sarathi').doc('state');
+  // Cloud copies get the same shape checks as load(), so an old or partial row cannot break the app.
+  function normalizeCloudState(raw) {
+    const base = defaultState();
+    const s = { ...base, ...raw };
+    s.settings = { ...base.settings, ...(raw.settings || {}) };
+    s.days = raw.days && typeof raw.days === 'object' && !Array.isArray(raw.days) ? raw.days : {};
+    ['categories', 'habits', 'templates', 'schedules', 'menuArchive'].forEach(k => { if (!Array.isArray(s[k])) s[k] = base[k]; });
+    ['menus', 'reminderLog'].forEach(k => { if (!s[k] || typeof s[k] !== 'object' || Array.isArray(s[k])) s[k] = {}; });
+    return s;
+  }
+
+  // One rolling backup per kind (instead of a new key every time), so localStorage cannot fill up.
+  function backupLocalState(tag) {
+    try { localStorage.setItem(`${KEY}.${tag}`, JSON.stringify(state)); } catch (_) {}
+  }
+  // One-time tidy-up of timestamped realtime backups created by earlier cloud versions.
+  function cleanOldRealtimeBackups() {
+    try {
+      Object.keys(localStorage)
+        .filter(k => k.startsWith(`${KEY}.realtime-backup.`))
+        .forEach(k => localStorage.removeItem(k));
+    } catch (_) {}
   }
 
   async function writeStateToCloud() {
-    if (!sarathiUser) return;
+    if (!sarathiUser || !sarathiSupabase) return;
     try {
-      const ref = cloudStateRef();
-      if (!ref) return;
-      await ref.set({
-        state: JSON.parse(JSON.stringify(state)),
-        updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-        schemaVersion: 1
-      });
+      const stamp = new Date().toISOString();
+      sarathiLastWriteAt = stamp;
+      const { error } = await sarathiSupabase
+        .from(SARATHI_SUPABASE_TABLE)
+        .upsert({ user_id: sarathiUser.id, state: JSON.parse(JSON.stringify(state)), updated_at: stamp }, { onConflict: 'user_id' });
+      if (error) throw error;
       setCloudStatus(`Synced to cloud · ${sarathiUser.email || 'signed in'}`);
     } catch (error) {
-      console.error('SARATHI cloud save failed.', error);
-      setCloudStatus(`${firebaseErrorMessage(error)} Local save is still available.`);
+      console.error('SARATHI Supabase save failed.', error);
+      setCloudStatus(`${supabaseErrorMessage(error)} Local save is still available.`);
     }
   }
 
@@ -186,13 +235,24 @@
     sarathiCloudTimer = setTimeout(() => { void writeStateToCloud(); }, 900);
   }
 
-  async function handleFirebaseSignIn(user) {
+  function refreshActiveViewAfterCloudUpdate() {
+    const activeView = document.body.dataset.sarathiView || 'home';
+    if (activeView === 'home') { if (typeof renderHomeCalendar === 'function') renderHomeCalendar(); }
+    else if (activeView === 'dashboard') renderDashboard();
+    else if (activeView === 'morning') renderMorning();
+    else if (activeView === 'evening') renderEvening();
+    else if (activeView === 'health') renderHealth();
+    else if (activeView === 'sleep') renderSleep();
+    else if (activeView === 'jala') renderJala();
+  }
+
+  async function handleSupabaseSignIn(user) {
     sarathiUser = user;
     sarathiCloudReady = false;
     sarathiCloudApplying = true;
-    if (sarathiCloudUnsubscribe) {
-      sarathiCloudUnsubscribe();
-      sarathiCloudUnsubscribe = null;
+    if (sarathiCloudChannel && sarathiSupabase) {
+      await sarathiSupabase.removeChannel(sarathiCloudChannel);
+      sarathiCloudChannel = null;
     }
     const signedOut = document.getElementById('sarathi-cloud-signed-out');
     const signedIn = document.getElementById('sarathi-cloud-signed-in');
@@ -203,84 +263,98 @@
     setCloudStatus('Checking cloud data…');
 
     try {
-      const ref = cloudStateRef();
-      const snapshot = await ref.get();
-      if (snapshot.exists && snapshot.data() && snapshot.data().state) {
-        const cloudState = snapshot.data().state;
+      const { data: row, error } = await sarathiSupabase
+        .from(SARATHI_SUPABASE_TABLE)
+        .select('state, updated_at')
+        .eq('user_id', user.id)
+        .maybeSingle();
+      if (error) throw error;
+
+      if (row && row.state && typeof row.state === 'object') {
         const useCloud = window.confirm(
-          'SARATHI found saved data in this Firebase account.\\n\\n' +
-          'Choose OK to load the cloud copy on this device. The current local copy will first be kept as a local backup.\\n\\n' +
-          'Choose Cancel to keep this device’s local data and upload it to the cloud instead.'
+          'SARATHI found saved data in this account.\n\n' +
+          'OK = load the cloud copy on this device (your current local copy is kept as a backup).\n\n' +
+          'Cancel = keep this device\u2019s local data and upload it to the cloud instead.'
         );
         if (useCloud) {
-          try { localStorage.setItem(`${KEY}.pre-cloud-backup.${Date.now()}`, JSON.stringify(state)); } catch (_) {}
-          state = { ...defaultState(), ...cloudState };
-          state.settings = { ...defaultState().settings, ...(cloudState.settings || {}) };
-          save();
-          setCloudStatus('Cloud data loaded on this device.');
+          backupLocalState('pre-cloud-backup');
+          state = normalizeCloudState(row.state);
+          try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (_) {}
+          refreshActiveViewAfterCloudUpdate();
+          setCloudStatus('Cloud data loaded on this device. A local backup was kept.');
         } else {
           await writeStateToCloud();
         }
       } else {
-        // First device to sign in: seed the empty cloud document with its existing local data.
+        // First device to sign in: seed the empty cloud row with this device's local data.
         await writeStateToCloud();
       }
+
       sarathiCloudReady = true;
       sarathiCloudApplying = false;
-      // Real-time updates keep other signed-in devices current. A local backup is retained
-      // before any incoming cloud snapshot is applied.
-      sarathiCloudUnsubscribe = ref.onSnapshot(snapshotNow => {
-        if (!snapshotNow.exists || !snapshotNow.data() || !snapshotNow.data().state) return;
-        const incoming = snapshotNow.data().state;
-        if (JSON.stringify(incoming) === JSON.stringify(state)) return;
-        sarathiCloudApplying = true;
-        try { localStorage.setItem(`${KEY}.realtime-backup.${Date.now()}`, JSON.stringify(state)); } catch (_) {}
-        state = { ...defaultState(), ...incoming };
-        state.settings = { ...defaultState().settings, ...(incoming.settings || {}) };
-        try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (_) {}
-        sarathiCloudApplying = false;
-        setCloudStatus('Updated from cloud · latest saved data loaded');
-        // Refresh the visible app without reloading the page.
-        const activeView = document.body.dataset.sarathiView || 'home';
-        if (activeView === 'dashboard') renderDashboard();
-        else if (activeView === 'morning') renderMorning();
-        else if (activeView === 'evening') renderEvening();
-        else if (activeView === 'health') renderHealth();
-        else if (activeView === 'sleep') renderSleep();
-        else if (activeView === 'jala') renderJala();
-      }, error => {
-        console.error('SARATHI cloud listener failed.', error);
-        setCloudStatus(firebaseErrorMessage(error));
-      });
+      sarathiCloudChannel = sarathiSupabase
+        .channel(`sarathi-state-${user.id}`)
+        .on('postgres_changes', {
+          event: '*',
+          schema: 'public',
+          table: SARATHI_SUPABASE_TABLE,
+          filter: `user_id=eq.${user.id}`
+        }, payload => {
+          const incoming = payload.new?.state;
+          if (!incoming || typeof incoming !== 'object') return;
+          // Ignore the echo of this device's own save.
+          if (payload.new.updated_at && sarathiLastWriteAt &&
+              new Date(payload.new.updated_at).getTime() === new Date(sarathiLastWriteAt).getTime()) return;
+          // Keep "applying" on while re-rendering, so re-render saves cannot ping-pong between devices.
+          sarathiCloudApplying = true;
+          backupLocalState('realtime-backup');
+          state = normalizeCloudState(incoming);
+          try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (_) {}
+          refreshActiveViewAfterCloudUpdate();
+          sarathiCloudApplying = false;
+          setCloudStatus('Updated from cloud · latest saved data loaded');
+        })
+        .subscribe(status => {
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            console.warn('SARATHI Supabase realtime status:', status);
+            setCloudStatus('Cloud saving is available; enable Realtime for live updates.');
+          }
+        });
       setCloudStatus(`Connected · ${user.email || 'signed in'}`);
     } catch (error) {
       sarathiCloudApplying = false;
-      console.error('SARATHI cloud initialization failed.', error);
-      setCloudStatus(`${firebaseErrorMessage(error)} Your local data is unchanged.`);
+      sarathiCloudReady = false;
+      console.error('SARATHI Supabase initialization failed.', error);
+      setCloudStatus(`${supabaseErrorMessage(error)} Your local data is unchanged.`);
     }
   }
 
-  async function initializeSarathiFirebase() {
+  async function initializeSarathiSupabase() {
     createCloudPanel();
+    cleanOldRealtimeBackups();
     try {
-      await loadFirebaseCompatScript('https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js');
-      await loadFirebaseCompatScript('https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js');
-      await loadFirebaseCompatScript('https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js');
-      if (!window.firebase) throw new Error('Firebase SDK did not load.');
-      sarathiFirebase = window.firebase.apps.length
-        ? window.firebase.app()
-        : window.firebase.initializeApp(SARATHI_FIREBASE_CONFIG);
-      sarathiAuth = sarathiFirebase.auth();
-      sarathiDb = sarathiFirebase.firestore();
-      sarathiAuth.onAuthStateChanged(user => {
-        if (user) {
-          void handleFirebaseSignIn(user);
+      await loadSupabaseScript();
+      sarathiSupabase = window.supabase.createClient(SARATHI_SUPABASE_URL, SARATHI_SUPABASE_PUBLISHABLE_KEY);
+      const { data: { session }, error } = await sarathiSupabase.auth.getSession();
+      if (error) throw error;
+      sarathiSupabase.auth.onAuthStateChange((event, sessionNow) => {
+        if (sessionNow?.user) {
+          // Token refreshes and duplicate events for the same user must not re-run the cloud sync.
+          if (sarathiSigningInId === sessionNow.user.id) {
+            if (sarathiUser) sarathiUser = sessionNow.user;
+            return;
+          }
+          sarathiSigningInId = sessionNow.user.id;
+          // Avoid doing cloud work directly inside the auth callback's internal lock.
+          setTimeout(() => { void handleSupabaseSignIn(sessionNow.user); }, 0);
         } else {
+          sarathiSigningInId = null;
           sarathiUser = null;
           sarathiCloudReady = false;
-          if (sarathiCloudUnsubscribe) {
-            sarathiCloudUnsubscribe();
-            sarathiCloudUnsubscribe = null;
+          sarathiCloudApplying = false;
+          if (sarathiCloudChannel) {
+            void sarathiSupabase.removeChannel(sarathiCloudChannel);
+            sarathiCloudChannel = null;
           }
           const signedOut = document.getElementById('sarathi-cloud-signed-out');
           const signedIn = document.getElementById('sarathi-cloud-signed-in');
@@ -289,13 +363,14 @@
           setCloudStatus('Not signed in · data is saved on this device');
         }
       });
+      if (!session?.user) setCloudStatus('Ready · sign in or create an account to sync devices');
     } catch (error) {
-      console.error('Could not initialize SARATHI Firebase.', error);
-      setCloudStatus('Could not load Firebase. Check your internet connection; local saving still works.');
+      console.error('Could not initialize SARATHI Supabase.', error);
+      setCloudStatus('Could not load Supabase. Check your internet connection; local saving still works.');
     }
   }
 
-  void initializeSarathiFirebase();
+  void initializeSarathiSupabase();
   const homeDate=document.getElementById('home-date'); if(homeDate) homeDate.textContent=new Date().toLocaleDateString(undefined,{weekday:'long',day:'numeric',month:'long'});
   function save(){
     try {
